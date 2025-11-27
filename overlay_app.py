@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import ctypes
 
 from PyQt6.QtWidgets import QApplication, QWidget
 from PyQt6.QtGui import (
@@ -13,6 +14,16 @@ from PyQt6.QtGui import (
 from PyQt6.QtCore import Qt, QPoint, QPointF
 
 
+# ---- Windows click-through helpers ----
+IS_WINDOWS = sys.platform.startswith("win")
+
+if IS_WINDOWS:
+    user32 = ctypes.windll.user32
+    GWL_EXSTYLE = -20
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_LAYERED = 0x00080000
+
+
 class Overlay(QWidget):
     def __init__(self):
         super().__init__()
@@ -22,7 +33,8 @@ class Overlay(QWidget):
         # Frameless, always-on-top, no taskbar entry
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowFlag(Qt.WindowType.Tool)
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, False)
+        # self.setWindowFlag(Qt.WindowType.Tool)
 
         # Allow per-pixel transparency
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -33,7 +45,7 @@ class Overlay(QWidget):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self.setWindowTitle(
-            "Overlay  |  Esc: exit, C: clear, 1–5: colors, wheel: size"
+            "Overlay  |  Esc: exit, C: clear, 1–5: colors, wheel: size, T: passthrough"
         )
 
         # Drawing state
@@ -47,6 +59,33 @@ class Overlay(QWidget):
 
         # Path for the stroke currently being drawn (for smoothing)
         self.current_path: QPainterPath | None = None
+
+        # Pass-through mode flag (for interacting with screen underneath)
+        self.pass_through = False
+        self.set_pass_through(False)  # ensure initial state is correct
+
+    # ---- pass-through control ----
+    def set_pass_through(self, enable: bool):
+        """Enable/disable mouse click-through while keeping keyboard working."""
+        self.pass_through = enable
+
+        # Qt-level (good for non-Windows / general)
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+            enable,
+        )
+
+        if IS_WINDOWS:
+            # Native Windows-level style so the OS ignores the window for mouse hits
+            hwnd = self.winId().__int__()
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if enable:
+                ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
+            else:
+                ex_style &= ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style)
+
+        print(f"Pass-through mode: {self.pass_through}")
 
     def resizeEvent(self, event):
         print(f"resizeEvent {self.width()}x{self.height()}")
@@ -66,16 +105,19 @@ class Overlay(QWidget):
 
     # ---- mouse drawing ----
     def mousePressEvent(self, event):
+        if self.pass_through:
+            return
         print("mousePressEvent")
         if event.button() == Qt.MouseButton.LeftButton:
             self.drawing = True
             start = event.position().toPoint()
             self.last_point = start
-            # QPainterPath() does not accept a QPoint; use moveTo with QPointF
             self.current_path = QPainterPath()
             self.current_path.moveTo(QPointF(start))
 
     def mouseMoveEvent(self, event):
+        if self.pass_through:
+            return
         if self.drawing and (event.buttons() & Qt.MouseButton.LeftButton):
             if self.canvas is None or self.current_path is None:
                 return
@@ -87,13 +129,14 @@ class Overlay(QWidget):
             mid_y = (self.last_point.y() + current.y()) / 2
             midf = QPointF(mid_x, mid_y)
 
-            # quadTo expects QPoints/QPointF — convert last_point/current to QPointF
             self.current_path.quadTo(QPointF(self.last_point), midf)
             self.last_point = current
 
             self.update()  # just repaint, don't draw to canvas yet
 
     def mouseReleaseEvent(self, event):
+        if self.pass_through:
+            return
         print("mouseReleaseEvent")
         if event.button() == Qt.MouseButton.LeftButton:
             self.drawing = False
@@ -164,6 +207,10 @@ class Overlay(QWidget):
             self.pen_color = QColor(255, 255, 0)
         elif key == Qt.Key.Key_5:
             self.pen_color = QColor(255, 255, 255)
+
+        elif key == Qt.Key.Key_T:
+            # Toggle pass-through mode
+            self.set_pass_through(not self.pass_through)
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
